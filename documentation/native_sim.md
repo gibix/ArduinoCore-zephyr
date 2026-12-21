@@ -199,3 +199,72 @@ flowchart TD
 - A board's job runs with `FQBN=arduino-git:<arch>:native_sim:mimic=<board>`, so the sketches see
   the board's defines and variant header.
 - The test data (`test-data`) is also published for `test_core.yml`, which reuses it.
+
+## 6. MCUboot simulator
+
+The `mcuboot-<mode>` jobs of the same workflow run the MCUboot simulator: bootutil and the core's
+MCUboot hooks (`mcuboot/hooks/`) in MCUboot's Rust simulator, not native_sim. It covers permanent
+and test requests, power loss at every flash operation, DFU boot mode, double tap and bad
+uploads; not the loader, the OTA library or the trial window. See also
+[MCUboot hooks](mcuboot_hooks.md) and [MCUboot update flows](mcuboot_update_flows.md).
+
+```mermaid
+flowchart LR
+  W["west.yml<br/>mcuboot revision"] --> S["tests/mcuboot/run_sim.sh"]
+  S -- "fetch + checkout" --> B["build/mcuboot-sim/sim"]
+  H["mcuboot/hooks<br/>(ARDUINO_MCUBOOT_HOOKS)"] --> B
+  ST["csupport/arduino_zephyr/<br/>Zephyr stand-ins"] --> B
+  B --> T["cargo test<br/>--test core --test arduino"]
+  T --> J["JSON report<br/>(SKETCH_REPORT)"]
+```
+
+- The script reads the MCUboot remote and revision from `west.yml`, fetches it into
+  `build/mcuboot-sim`, and runs `cargo test` in `sim/` with
+  `ARDUINO_MCUBOOT_HOOKS=<core>/mcuboot/hooks`.
+- Feature `arduino-hooks` compiles the core's `boot_hooks.c`, `dfu_boot_mode.c` and
+  `double_tap.c` into the simulator (`csupport/arduino_boot.c`), against stand-ins for hwinfo,
+  retained_mem, bootmode, reboot, USB DFU (`csupport/arduino_zephyr/sim_arduino.h`).
+  `arduino_boot.c` replays one boot in the order of `boot/zephyr/main.c`: double tap `SYS_INIT`s,
+  `boot_go_hook()`, `boot_go()`, `mcuboot_status_change()`.
+- Features per mode: `<mode>,sig-ecdsa,bootstrap,validate-primary-slot,arduino-hooks`.
+- `--test core`: upstream MCUboot tests with the hooks built in (the hooks must not break stock
+  behaviour). `--test arduino`: hook tests.
+
+#### Usage
+
+```sh
+# from the core root; needs git, cargo, jq, a C compiler
+tests/mcuboot/run_sim.sh                    # swap-offset swap-move overwrite-only
+tests/mcuboot/run_sim.sh swap-offset        # one mode
+tests/mcuboot/run_sim.sh -f swap-move       # -f: skip the slow power-loss sweeps
+SKETCH_REPORT=report.json tests/mcuboot/run_sim.sh
+```
+
+Modes: `swap-offset`, `swap-move`, `overwrite-only`, `swap-scratch`. Slow tests run unless `-f`
+(`MCUBOOT_RUN_SLOW_TESTS=1`). `overwrite-only` skips `oversized_bootstrap`, which upstream never
+runs in that mode and fails there.
+
+Manual run, inside the fork's `sim/`:
+
+```sh
+ARDUINO_MCUBOOT_HOOKS=<core>/mcuboot/hooks MCUBOOT_RUN_SLOW_TESTS=1 \
+  cargo test --release --features swap-offset,sig-ecdsa,bootstrap,validate-primary-slot,arduino-hooks \
+  --test core --test arduino
+```
+
+#### Hook tests (`sim/tests/arduino.rs`, `sim/src/arduino.rs`)
+
+| Test | Checks |
+|---|---|
+| `arduino_perm_copy_with_fails` | permanent request overwrites slot0 (no swap), interrupted at every flash op, never reverted |
+| `arduino_dfu_boot_mode` | boot mode → DFU once, download installed in the same boot; no request → no DFU; request during an interrupted swap → swap first, request cleared; no image → reboot into DFU |
+| `arduino_double_tap` | one press boots; second press in window → DFU once; software/watchdog resets never wait |
+| `arduino_bad_uploads` | corrupted / truncated permanent upload not installed and does not invalidate slot0; torn request settles |
+| `arduino_upload_scenarios` | USB upload during/after an OTA trial; empty/oversized request; loader boot mode left alone; bad DFU download with no image; DFU during a trial; bad upload during a trial → trial image confirmed; OTA during a trial |
+
+#### Adding a Zephyr API used by a hook
+
+1. Add the stand-in to `sim/mcuboot-sys/csupport/arduino_zephyr/sim_arduino.h` as a new commit on
+   the fork branch `arduino-v2.5.1` (`-Werror -std=c99`).
+2. Tag it (`v2.5.1-arduinoN+1`). Never move or amend an existing tag: released cores pin it.
+3. Bump the `mcuboot` revision in `west.yml` to the new tag.
